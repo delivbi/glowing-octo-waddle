@@ -1,0 +1,89 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 1440
+
+    steps:
+      - name: Configure RDP
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Create RDP User
+        shell: powershell
+        run: |
+          $password = -join (
+            (48..57) + (65..90) + (97..122) |
+            Get-Random -Count 24 |
+            ForEach-Object { [char]$_ }
+          )
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          New-LocalUser -Name "RDP" `
+            -Password $securePass `
+            -AccountNeverExpires
+
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+
+          "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $path = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $path
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$path`" /quiet /norestart" `
+            -Wait
+
+      - name: Connect Tailscale
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 30 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 5
+            $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+          }
+
+          if (-not $ip) {
+            throw "Tailscale IP not assigned"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Display RDP Credentials
+        shell: powershell
+        run: |
+          Write-Host "RDP ADDRESS: $env:TAILSCALE_IP"
+          Write-Host "USERNAME: RDP"
+          Write-Host "PASSWORD: $env:RDP_PASSWORD"
+
+      - name: Keep Alive For 24 Hours
+        shell: powershell
+        run: |
+          $end = (Get-Date).AddHours(24)
+
+          while ((Get-Date) -lt $end) {
+            Write-Host "RDP Active: $(Get-Date)"
+            Start-Sleep -Seconds 300
+          }
